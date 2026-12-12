@@ -221,6 +221,67 @@
     check('a cloned native style connects to its destination', getComputedStyle(lateMount).color === 'rgb(9, 8, 7)');
     it.createElementTop('guest-panel'); it.setId(18); it.appendChildrenToTop(1);
     check('unreserved custom tags remain inert', !it.getNode(18).shadowRoot && !customElements.get('guest-panel'));
+
+    // A bubbling listener is delegated to the root that holds the element. A shadow root hides
+    // every event that is not composed (`change`, `submit`, `reset`, `scroll`, …) from the roots
+    // outside it, so each root delegates on its own; a composed event is seen by every root on
+    // its way out and must be handled exactly once.
+    let count = seen.length;
+    it.pushId(10); it.child(0); it.child(0); // root -> a -> section -> panel
+    it.createElementTop('input'); it.setId(20); it.addTopEventListener('change', true);
+    it.appendChildrenToTop(1); it.pop();
+    const deep = it.getNode(20);
+    deep.dispatchEvent(new Event('change', { bubbles: true }));
+    check('a non-composed event inside a nested mount is handled once with the inner id',
+      seen.length === count + 1 && seen.at(-1) === 'change:20', seen.join(','));
+    count = seen.length;
+    deep.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    check('a composed event crossing two mounts is handled once',
+      seen.length === count + 1 && seen.at(-1) === 'change:20', seen.join(','));
+    // the outer mount alone: one root between the element and the document
+    count = seen.length;
+    it.pushId(10); it.child(0);
+    it.createElementTop('input'); it.setId(21); it.addTopEventListener('change', true);
+    it.appendChildrenToTop(1); it.pop();
+    it.getNode(21).dispatchEvent(new Event('change', { bubbles: true }));
+    check('a non-composed event inside one mount is handled once',
+      seen.length === count + 1 && seen.at(-1) === 'change:21', seen.join(','));
+    // a mount built detached takes its listeners with it when it connects
+    count = seen.length;
+    it.pushId(10); it.child(0);
+    it.createElementTop('ct-probe-0badf00d'); it.setId(22);
+    it.createElementTop('button'); it.setId(23); it.addTopEventListener('change', true);
+    it.appendChildrenToTop(1); // button -> the mount's root, mount still detached
+    const probeMount = it.getNode(22), probeButton = it.getNode(23);
+    probeButton.dispatchEvent(new Event('change', { bubbles: true }));
+    check('a mount that is not connected yet does not delegate', seen.length === count, seen.join(','));
+    it.appendChildrenToTop(1); it.pop(); // mount -> section, inside a's root
+    probeButton.dispatchEvent(new Event('change', { bubbles: true }));
+    check('a mount delegates every event name it already has on connection',
+      seen.length === count + 1 && seen.at(-1) === 'change:23', seen.join(','));
+    count = seen.length;
+    probeMount.remove();
+    probeButton.dispatchEvent(new Event('change', { bubbles: true }));
+    check('a removed mount stops delegating', seen.length === count, seen.join(','));
+    a.shadowRoot.querySelector('section').append(probeMount);
+    probeButton.dispatchEvent(new Event('change', { bubbles: true }));
+    check('a reconnected mount delegates again',
+      seen.length === count + 1 && seen.at(-1) === 'change:23', seen.join(','));
+    // an event name first delegated after the mount connected reaches it too
+    count = seen.length;
+    it.pushId(23); it.addTopEventListener('input', true); it.pop();
+    probeButton.dispatchEvent(new Event('input', { bubbles: true }));
+    check('an event name delegated later reaches the mount',
+      seen.length === count + 1 && seen.at(-1) === 'input:23', seen.join(','));
+    // a shadow root this interpreter does not own leaves the event to the document root
+    count = seen.length;
+    const foreign = document.createElement('div');
+    root.append(foreign);
+    foreign.attachShadow({ mode: 'open' }).append(document.createElement('button'));
+    foreign.shadowRoot.firstChild.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    check('a foreign shadow root still reaches the document root once',
+      seen.length === count + 1 && seen.at(-1) === 'click:0', seen.join(','));
+    foreign.remove();
   } catch (e) {
     check("harness ran without throwing", false, String(e && e.stack || e));
   }

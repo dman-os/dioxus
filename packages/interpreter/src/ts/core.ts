@@ -168,6 +168,16 @@ function themeSheet(): CSSStyleSheet {
   return userSheet ??= new CSSStyleSheet();
 }
 
+// A bubbling listener is delegated to the root that contains the element, and a shadow root
+// hides the events that are not composed (`change`, `submit`, `reset`, `invalid`, `select`,
+// `scroll`, …) from every root outside it. Every interpreter therefore keeps its own delegated
+// listener on the shadow roots this bundle creates, for as long as they are connected.
+interface RootObserver {
+  adopt(root: ShadowRoot): void;
+  drop(root: ShadowRoot): void;
+}
+const rootObservers = new Set<RootObserver>();
+
 // Dioxus builds detached trees bottom-up. Children need their destination before
 // a host is upgraded, but the host's registry depends on where it will land.
 // Give it an open root now and defer only the definition to insertion time.
@@ -187,6 +197,19 @@ class CtMount extends HTMLElement {
   constructor() {
     super();
     CtMount.prepare(this);
+  }
+
+  // Children are built and listen before the mount is inserted, so the root is adopted on
+  // connection, when every listener it holds is known. A mount that is removed and inserted
+  // again is adopted again; one that goes away takes its delegated listeners with it.
+  connectedCallback() {
+    const root = this.shadowRoot;
+    if (root) for (const observer of rootObservers) observer.adopt(root);
+  }
+
+  disconnectedCallback() {
+    const root = this.shadowRoot;
+    if (root) for (const observer of rootObservers) observer.drop(root);
   }
 
   attributeChangedCallback(_name: string, _old: string | null, text: string | null) {
@@ -295,6 +318,13 @@ interface ListenerElement extends Element {
   listening?: number;
 }
 
+// One delegated event name: how many elements listen for it, and the callback each root
+// listens with.
+interface DelegatedListener {
+  active: number;
+  callbacks: Map<EventTarget, EventListener>;
+}
+
 // A stack entry pairs a DOM node with the ElementId it was pushed under, or
 // `null` for nodes pushed positionally (e.g. cloned template children).
 type StackEntry = [Node, NodeId | null];
@@ -302,7 +332,7 @@ type StackEntry = [Node, NodeId | null];
 export class BaseInterpreter {
   // non bubbling events listen at the element the listener was created at
   global: {
-    [key: string]: { active: number; callback: EventListener };
+    [key: string]: DelegatedListener;
   };
   // bubbling events can listen at the root element
   local: {
@@ -310,6 +340,14 @@ export class BaseInterpreter {
       [key: string]: EventListener;
     };
   };
+
+  // The shadow roots this interpreter delegates to, beside `root`. A mount's root is adopted
+  // while it is connected (see `CtMount`); a legacy `data-dioxus-shadow` root is adopted when
+  // it is created and dropped once its host has left the document.
+  shadowRoots: Set<ShadowRoot>;
+  // Roots whose host has been in the document: only those are pruned when the host is gone,
+  // so a root that is still waiting to be inserted is never dropped.
+  connectedRoots: WeakSet<ShadowRoot>;
 
   root: HTMLElement;
   handler: EventListener;
@@ -334,6 +372,8 @@ export class BaseInterpreter {
   initialize(root: HTMLElement, handler: EventListener | null = null) {
     this.global = {};
     this.local = {};
+    this.shadowRoots = new Set();
+    this.connectedRoots = new WeakSet();
     this.scrollProxies = new Set();
     this.root = root;
 
@@ -344,6 +384,11 @@ export class BaseInterpreter {
 
     // make sure to set the root element's ID so it still registers events
     root.setAttribute("data-dioxus-id", "0");
+
+    rootObservers.add({
+      adopt: (shadow) => this.adoptShadowRoot(shadow),
+      drop: (shadow) => this.dropShadowRoot(shadow),
+    });
   }
 
   handleResizeEvent(entry: ResizeObserverEntry) {
@@ -476,18 +521,79 @@ export class BaseInterpreter {
     }
 
     if (bubbles) {
-      if (this.global[event_name] === undefined) {
-        this.global[event_name] = { active: 1, callback: this.handler };
-        this.root.addEventListener(event_name, this.handler);
-      } else {
-        this.global[event_name].active++;
+      this.pruneShadowRoots();
+      let entry = this.global[event_name];
+      if (entry === undefined) {
+        entry = this.global[event_name] = { active: 0, callbacks: new Map() };
+        this.delegate(this.root, event_name, entry);
+        for (const shadow of this.shadowRoots) {
+          this.delegate(shadow, event_name, entry);
+        }
       }
+      entry.active++;
     } else {
       const id = element.getAttribute("data-dioxus-id");
       if (!this.local[id]) {
         this.local[id] = {};
       }
       element.addEventListener(event_name, this.handler);
+    }
+  }
+
+  // Listen for `name` on one root, on behalf of every element below it. An event that starts
+  // inside a shadow root reaches every root on its way out, so only one of them handles it.
+  delegate(node: EventTarget, name: string, entry: DelegatedListener) {
+    const callback: EventListener = (event) => {
+      if (this.claims(node, event)) this.handler(event);
+    };
+    entry.callbacks.set(node, callback);
+    node.addEventListener(name, callback);
+  }
+
+  // Whether this root is the one that handles the event: the innermost root this interpreter
+  // delegates to. The roots above it see a composed event again and leave it to that one, and a
+  // root this interpreter does not delegate to (a foreign shadow root) leaves the event to the
+  // next one out, which is how a bubbling listener behaved before any root was adopted.
+  claims(node: EventTarget, event: Event): boolean {
+    for (const entry of event.composedPath()) {
+      const root = (entry as Node).getRootNode?.();
+      if (root === node) return true;
+      if (root instanceof ShadowRoot && this.shadowRoots.has(root)) return false;
+    }
+    return node === this.root;
+  }
+
+  // Take a shadow root into this interpreter's delegation, with every event name already
+  // delegated. Called when a mount connects and when a legacy shadow root is created.
+  adoptShadowRoot(shadow: ShadowRoot) {
+    if (this.shadowRoots.has(shadow)) return;
+    this.shadowRoots.add(shadow);
+    for (const [name, entry] of Object.entries(this.global)) {
+      this.delegate(shadow, name, entry);
+    }
+  }
+
+  dropShadowRoot(shadow: ShadowRoot) {
+    if (!this.shadowRoots.delete(shadow)) return;
+    for (const [name, entry] of Object.entries(this.global)) {
+      const callback = entry.callbacks.get(shadow);
+      if (callback) {
+        shadow.removeEventListener(name, callback);
+        entry.callbacks.delete(shadow);
+      }
+    }
+  }
+
+  // Drop the legacy roots whose host has left the document. A mount's root reports its own
+  // disconnection; a legacy root has no such callback, and a host removed with its subtree is
+  // only noticed here, on the next delegation.
+  pruneShadowRoots() {
+    for (const shadow of this.shadowRoots) {
+      if (shadow.host.isConnected) {
+        this.connectedRoots.add(shadow);
+      } else if (this.connectedRoots.has(shadow)) {
+        this.dropShadowRoot(shadow);
+      }
     }
   }
 
@@ -504,12 +610,12 @@ export class BaseInterpreter {
   }
 
   removeBubblingListener(event_name: string) {
-    this.global[event_name].active--;
-    if (this.global[event_name].active === 0) {
-      this.root.removeEventListener(
-        event_name,
-        this.global[event_name].callback,
-      );
+    const entry = this.global[event_name];
+    entry.active--;
+    if (entry.active === 0) {
+      for (const [node, callback] of entry.callbacks) {
+        node.removeEventListener(event_name, callback);
+      }
       delete this.global[event_name];
     }
   }
@@ -654,6 +760,8 @@ export class BaseInterpreter {
     const shadow = element.attachShadow({ mode: "open" });
     adoptOwnSheet(shadow, element.getAttribute(SHADOW_SHEET_ATTRIBUTE) ?? "");
     shadow.append(...Array.from(element.childNodes));
+    // The children moved in may already listen, so this root takes over their delegation now.
+    this.adoptShadowRoot(shadow);
     return shadow;
   }
 

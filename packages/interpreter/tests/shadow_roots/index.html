@@ -79,7 +79,13 @@
     // host CSS flows in; a micro's unlayered sheet beats the kit; the micro's CSS never leaks out
     inner.classList.add("kit-probe");
     check("host stylesheet applies inside the shadow root", getComputedStyle(inner).color === "rgb(1, 2, 3)", getComputedStyle(inner).color);
-    check("the shadow root adopts one shared kit sheet", host.shadowRoot.adoptedStyleSheets.length === 1);
+    // The kit is shared; each root also owns a private sheet (even when initially empty).
+    const [kit, local] = host.shadowRoot.adoptedStyleSheets;
+    const sibling = document.createElement("div");
+    it.setAttributeInner(sibling, "data-dioxus-shadow", "", null);
+    check("the shadow roots share the kit but not their own sheets",
+      kit && local && sibling.shadowRoot.adoptedStyleSheets[0] === kit &&
+      sibling.shadowRoot.adoptedStyleSheets[1] !== local);
     const microStyle = document.createElement("style");
     microStyle.textContent = ".kit-probe{color:rgb(4, 5, 6)} .leak-probe{color:rgb(9, 9, 9)}";
     host.shadowRoot.prepend(microStyle);
@@ -103,8 +109,9 @@
     check("walk from un-id'd shadow descendant crosses to nearest id", seen.at(-1) === "click:2", seen.join(","));
 
     // insertAfter / insertBefore / replaceWith with an anchor inside the shadow root
+    // Insertions leave the anchor on the stack (unlike replacement).
     it.pushId(2); it.createElementTop("b"); it.setId(6); it.insertAfterTop(1);
-    it.pushId(2); it.createElementTop("i"); it.setId(7); it.insertBeforeTop(1);
+    it.createElementTop("i"); it.setId(7); it.insertBeforeTop(1); it.pop();
     const order = [...host.shadowRoot.children].map((n) => n.tagName);
     check("insertAfter/insertBefore with shadow anchor", order.join() === "I,BUTTON,B" && host.childNodes.length === 0, order.join());
     it.pushId(6); it.createElementTop("u"); it.setId(8); it.replaceTopWith(1);
@@ -133,6 +140,87 @@
     const late = it.stack.at(-1)[0];
     check("late attribute moves existing children into shadow root", late.shadowRoot?.firstChild?.tagName === "P" && late.childNodes.length === 0);
     it.pop();
+    const outer = 'ct-layout-01234567', nested = 'ct-panel-12345678';
+    // Build detached templates. The nested host is created before its destination
+    // registry is known, and is separated from its parent by a plain wrapper.
+    for (const id of [10, 11]) {
+      it.createElementTop(outer);
+      it.createElementTop('section');
+      it.createElementTop(nested);
+      it.setTopAttribute('data-ct-sheet', '.probe { color: rgb(4, 5, 6) }', null);
+      it.createElementTop('button');
+      it.setTopAttribute('class', 'probe', null);
+      it.appendChildrenToTop(1);
+      it.appendChildrenToTop(1);
+      it.appendChildrenToTop(1);
+      if (id === 11) it.cloneTop();
+      it.setId(id);
+      it.appendChildrenToTop(1);
+    }
+    const a = it.getNode(10), b = it.getNode(11);
+    check('the document registers a generated tag once', customElements.get(outer) === a.constructor && a.constructor === b.constructor);
+    const panel = a.shadowRoot.querySelector(nested), copy = b.shadowRoot.querySelector(nested);
+    const scoped = a.shadowRoot.customElementRegistry && a.shadowRoot.customElementRegistry !== customElements;
+    check('scoped registry used when supported', !('customElementRegistry' in ShadowRoot.prototype) || scoped ||
+      (() => { try { new CustomElementRegistry(); return false; } catch (e) { return e instanceof TypeError; } })());
+    check('bindings upgrade in the receiving registry, including clones', scoped ?
+      a.shadowRoot.customElementRegistry.get(nested) === panel.constructor &&
+      b.shadowRoot.customElementRegistry.get(nested) === copy.constructor &&
+      panel.constructor !== copy.constructor && !customElements.get(nested) :
+      customElements.get(nested) === panel.constructor && panel.constructor === copy.constructor);
+    const color = p => getComputedStyle(p.shadowRoot.firstElementChild).color;
+    check('nested content and styles survive cloning', color(panel) === 'rgb(4, 5, 6)' && color(copy) === color(panel));
+    const original = panel.shadowRoot;
+    panel.setAttribute('data-ct-sheet', '.probe { color: rgb(9, 8, 7) }');
+    check('updating a sheet is local', color(panel) === 'rgb(9, 8, 7)' && color(copy) === 'rgb(4, 5, 6)');
+    panel.removeAttribute('data-ct-sheet');
+    copy.removeAttribute('data-ct-sheet');
+    check('all insertions consumed their operands', it.stack.length === 1 && it.stack[0][0] === root && root.contains(b));
+    // The shell is a native presentation *inside* a mount. It cannot address
+    // the interpreter root. Its stylesheet nodes live under ordinary wrappers.
+    it.pushId(10); it.child(0);
+    it.createElementTop('ct-style'); it.setId(13);
+    it.setTopAttribute('data-ct-user-sheet', '.probe { color: rgb(44, 55, 66) }', null);
+    check('a detached theme does not affect live mounts', color(copy) !== 'rgb(44, 55, 66)');
+    it.appendChildrenToTop(1); it.pop();
+    check('one theme update reaches both roots', color(panel) === 'rgb(44, 55, 66)' && color(copy) === color(panel) &&
+      original.adoptedStyleSheets[1] === copy.shadowRoot.adoptedStyleSheets[1]);
+    a.remove(); root.append(a);
+    check('reconnecting preserves the root and content', panel.shadowRoot === original && color(panel) === 'rgb(44, 55, 66)');
+    it.pushId(10); it.child(0); it.child(0);
+    it.createElementTop('button'); it.setId(12); it.addTopEventListener('click', true);
+    it.appendChildrenToTop(1); it.pop();
+    it.getNode(12).click();
+    check('nested generated hosts route events and positional walks', seen.at(-1) === 'click:12' && it.getNode(12).parentNode === original);
+    it.setAttributeInner(panel, 'data-ct-user-sheet', '.probe { color: red }', null);
+    check('child attributes cannot write the shared theme', color(copy) === 'rgb(44, 55, 66)');
+    it.pushId(13);
+    it.removeTopAttribute('data-ct-user-sheet', null);
+    check('clearing a theme reaches both roots', color(panel) !== 'rgb(44, 55, 66)' && color(copy) === color(panel));
+    it.setTopAttribute('data-ct-user-sheet', '.probe { color: rgb(66, 55, 44) }', null);
+    it.pop();
+    it.pushId(10); it.child(0); it.child(0);
+    it.createElementTop('ct-style'); it.setId(14);
+    it.setTopAttribute('data-ct-sheet', '.probe { color: rgb(1, 1, 1) }', null);
+    it.appendChildrenToTop(1); it.pop();
+    check('a native draft beats the theme only in its own mount', color(panel) === 'rgb(1, 1, 1)' && color(copy) === 'rgb(66, 55, 44)');
+    it.pushId(14); it.setTopAttribute('data-ct-sheet', '.probe { color: rgb(2, 2, 2) }', null);
+    check('a native sheet replaces in place', panel.shadowRoot === original && color(panel) === 'rgb(2, 2, 2)');
+    it.removeTop();
+    check('removing a draft reveals the theme', color(panel) === 'rgb(66, 55, 44)');
+    it.pushId(13); it.removeTop();
+    check('unmounting the theme owner clears the shared sheet', original.adoptedStyleSheets[1].cssRules.length === 0 && color(copy) === color(panel));
+    it.pushId(10); it.createElementTop('div'); it.setId(15); it.appendChildrenToTop(1); it.pop();
+    it.pushId(15); it.createElementTop('ct-late-abcdef12'); it.setId(16); it.replaceTopWith(1);
+    const lateMount = it.getNode(16);
+    check('replacement uses the receiving registry', lateMount.parentNode === a.shadowRoot &&
+      (scoped ? a.shadowRoot.customElementRegistry : customElements).get(lateMount.localName) === lateMount.constructor);
+    it.pushId(16); it.createElementTop('ct-style'); it.cloneTop(); it.setId(17);
+    it.setTopAttribute('data-ct-sheet', ':host{color:rgb(9, 8, 7)}', null);
+    it.appendChildrenToTop(1); it.pop();
+    check('a cloned native style connects to its destination', getComputedStyle(lateMount).color === 'rgb(9, 8, 7)');
+    it.createElementTop('guest-panel'); it.setId(18); it.appendChildrenToTop(1);
+    check('unreserved custom tags remain inert', !it.getNode(18).shadowRoot && !customElements.get('guest-panel'));
   } catch (e) {
     check("harness ran without throwing", false, String(e && e.stack || e));
   }

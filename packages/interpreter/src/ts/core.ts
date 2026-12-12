@@ -35,11 +35,9 @@ const VIEWPORT_SCROLL_EVENTS = ["scroll", "scrollend"];
 //      unlayered rule, so (the host's own layers, a design system's `reset`, `tokens`, `kit` and
 //      `user`, nest inside it as `host.reset`, `host.tokens`, `host.kit`, `host.user`; the layer
 //      is named `host` so that a host layer called `kit` does not read as `kit.kit`)
-//   2. the micro's own sanitized `<style>` inside the shadow root (unlayered) beats the host sheet;
-//   3. USER_SHEET, the seam for a user stylesheet that comes last. It would be adopted unlayered
-//      after the host sheet (adopted sheets follow the root's own `<style>` elements in the
-//      cascade), so it beats both. It is not built yet: `hostSheets` returns only the host sheet
-//      for now.
+//   2. the shared @layer user sheet, supplied once by the host's ct-style;
+//   3. the mount's private unlayered sheet (including a native draft preview)
+//      beats both layers. The user sheet never needs copying into a mount.
 // `@layer host, user;` is declared first so a top-level `@layer user` block outranks everything
 // the host brought, whatever order it arrives in.
 //
@@ -138,6 +136,151 @@ function adoptOwnSheet(shadow: ShadowRoot, text: string) {
     shadow.adoptedStyleSheets = [...hostSheets(), own];
   }
   own.replaceSync(text);
+}
+
+// Host-generated bindings are a reserved vocabulary. Never register arbitrary guest tags.
+const mountTag = /^ct-[a-z0-9-]+-[0-9a-f]{8}$/;
+const mountSheet = 'data-ct-sheet';
+const userSheetAttribute = 'data-ct-user-sheet';
+// The DOM types in some of the supported TS releases predate scoped registries.
+type ScopedRegistry = CustomElementRegistry & { initialize(node: Node): void };
+function registryOf(root: ShadowRoot | Document): CustomElementRegistry | null {
+  return (root as ShadowRoot & { customElementRegistry?: CustomElementRegistry }).customElementRegistry ?? null;
+}
+
+// WebKit can expose initialize() but still throw on construction. Check the
+// actual registry association once, including engines that ignore the option.
+function supportsScopedMounts(): boolean {
+  if (!globalThis.CustomElementRegistry || !('initialize' in CustomElementRegistry.prototype)) return false;
+  try {
+    const registry = new CustomElementRegistry();
+    const root = document.createElement('div').attachShadow({mode: 'open', customElementRegistry: registry});
+    return registryOf(root) === registry;
+  } catch (error) {
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
+}
+const scoped = supportsScopedMounts();
+let userSheet: CSSStyleSheet | undefined;
+
+function themeSheet(): CSSStyleSheet {
+  return userSheet ??= new CSSStyleSheet();
+}
+
+// Dioxus builds detached trees bottom-up. Children need their destination before
+// a host is upgraded, but the host's registry depends on where it will land.
+// Give it an open root now and defer only the definition to insertion time.
+class CtMount extends HTMLElement {
+  static observedAttributes = [mountSheet];
+
+  static prepare(element: HTMLElement) {
+    if (element.shadowRoot) return;
+    const root = element.attachShadow(scoped
+      ? { mode: 'open', customElementRegistry: new CustomElementRegistry() }
+      : { mode: 'open' });
+    const own = new CSSStyleSheet();
+    ownSheets.set(root, own);
+    root.adoptedStyleSheets = [...hostSheets(), themeSheet(), own];
+  }
+
+  constructor() {
+    super();
+    CtMount.prepare(this);
+  }
+
+  attributeChangedCallback(_name: string, _old: string | null, text: string | null) {
+    ownSheets.get(this.shadowRoot!)!.replaceSync(text ?? '');
+  }
+}
+
+// Native styles are rendered below their mount, often several components deep.
+// A reserved, hidden element publishes on connection (before paint), never from
+// detached templates. Guest admission excludes both this tag and its attributes.
+const styleTag = 'ct-style';
+const sheetOwners = new WeakMap<CSSStyleSheet, CtStyle>();
+class CtStyle extends HTMLElement {
+  static observedAttributes = [mountSheet, userSheetAttribute];
+  private local?: CSSStyleSheet;
+
+  connectedCallback() {
+    const root = this.getRootNode();
+    if (root instanceof ShadowRoot) this.local = ownSheets.get(root);
+    for (const name of CtStyle.observedAttributes) {
+      if (this.hasAttribute(name)) this.update(name, this.getAttribute(name));
+    }
+  }
+
+  attributeChangedCallback(name: string, old: string | null, text: string | null) {
+    if (this.isConnected && old !== text) this.update(name, text);
+  }
+
+  disconnectedCallback() {
+    this.update(mountSheet, null);
+    this.update(userSheetAttribute, null);
+    this.local = undefined;
+  }
+
+  private update(name: string, text: string | null) {
+    const shared = name === userSheetAttribute;
+    const sheet = shared ? themeSheet() : this.local;
+    if (!sheet) return;
+    if (text === null) {
+      // A replacement may have already taken ownership before the old node left.
+      if (sheetOwners.get(sheet) !== this) return;
+      sheetOwners.delete(sheet);
+    } else {
+      sheetOwners.set(sheet, this);
+    }
+    sheet.replaceSync(shared && text ? `@layer user {\n${text}\n}` : text ?? '');
+  }
+}
+
+function defineBinding(registry: CustomElementRegistry, tag: string) {
+  const base: typeof HTMLElement = tag === styleTag ? CtStyle : CtMount;
+  const existing = registry.get(tag);
+  if (!existing) {
+    // A registry rejects defining a second name with the same constructor.
+    registry.define(tag, class extends base {});
+  } else if (!(existing.prototype instanceof base)) {
+    throw new Error(`Foreign definition of reserved binding ${tag}`);
+  }
+}
+
+// Only detached subtrees with pending mounts carry bookkeeping. Ordinary DOM
+// insertions need neither a tree walk nor a scan of all active shadow roots.
+const pendingMounts = new WeakMap<Node, HTMLElement[]>();
+function isBinding(tag: string) {
+  return tag === styleTag || mountTag.test(tag);
+}
+
+function createMount(tag: string): HTMLElement {
+  if (!scoped) defineBinding(customElements, tag);
+  const element = document.createElement(tag, scoped ? {customElementRegistry: null} : undefined);
+  if (tag !== styleTag) {
+    if (scoped) CtMount.prepare(element);
+    element.setAttribute('data-ct-mount', '');
+  }
+  if (scoped) pendingMounts.set(element, [element]);
+  return element;
+}
+
+function bindMounts(node: Node, parent: Node) {
+  const pending = pendingMounts.get(node);
+  if (!pending) return;
+  pendingMounts.delete(node);
+  const root = parent.getRootNode();
+  if (!(root instanceof ShadowRoot || root instanceof Document)) {
+    const earlier = pendingMounts.get(root);
+    if (earlier) earlier.push(...pending);
+    else pendingMounts.set(root, pending);
+    return;
+  }
+  const registry = (registryOf(root) ?? customElements) as ScopedRegistry;
+  for (const element of pending) {
+    defineBinding(registry, element.localName);
+    registry.initialize(element);
+  }
 }
 
 // The node that holds `node`'s children: its shadow root when it has one,
@@ -447,7 +590,8 @@ export class BaseInterpreter {
 
   createElementTop(tag: string, ns: string | null) {
     this.stack.push([
-      ns ? document.createElementNS(ns, tag) : document.createElement(tag),
+      ns ? document.createElementNS(ns, tag) :
+        isBinding(tag) ? createMount(tag) : document.createElement(tag),
       null,
     ]);
   }
@@ -468,16 +612,27 @@ export class BaseInterpreter {
   cloneDeep(node: Node): Node {
     if (
       !(node instanceof Element) ||
-      !(node.shadowRoot || node.querySelector(`[${SHADOW_ATTRIBUTE}]`))
+      !(node.shadowRoot || node.localName === styleTag ||
+        node.querySelector(`[${SHADOW_ATTRIBUTE}], [data-ct-mount], ${styleTag}`))
     ) {
       return node.cloneNode(true);
     }
-    const copy = node.cloneNode(false) as Element;
-    const into = copy.hasAttribute(SHADOW_ATTRIBUTE)
-      ? this.ensureShadowRoot(copy)
-      : copy;
+    // A native clone inherits its source registry. Recreate a binding with a
+    // fresh root so an enclosing template clone can supply its own registry.
+    let copy: Element;
+    if (isBinding(node.localName) && node instanceof HTMLElement) {
+      copy = createMount(node.localName);
+      for (const attr of Array.from(node.attributes)) {
+        copy.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+      }
+    } else {
+      copy = node.cloneNode(false) as Element;
+    }
+    const into = this.ensureShadowRoot(copy);
     for (const child of childContainer(node).childNodes) {
-      into.appendChild(this.cloneDeep(child));
+      const clone = this.cloneDeep(child);
+      bindMounts(clone, into);
+      into.appendChild(clone);
     }
     return copy;
   }
@@ -597,7 +752,11 @@ export class BaseInterpreter {
     this.createListener(event_name, node, bubbles);
   }
 
-  addTopForeignEventListener(event_name: string, bubbles: boolean) {
+  addTopForeignEventListener(
+    this: BaseInterpreter & Pick<import('./native').NativeInterpreter, 'sendSerializedEvent'>,
+    event_name: string,
+    bubbles: boolean,
+  ) {
     const node = this.stack[this.stack.length - 1][0] as ListenerElement;
     const id = this.currentTopId();
     if (node.listening) node.listening += 1;
@@ -631,6 +790,7 @@ export class BaseInterpreter {
   // when `cursorBefore` is null. Insertion order is preserved.
   applyChunk(items: StackEntry[], parent: Node, cursorBefore: Node | null) {
     for (const [node] of items) {
+      if (scoped) bindMounts(node, parent);
       parent.insertBefore(node, cursorBefore);
     }
   }

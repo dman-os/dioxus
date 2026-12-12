@@ -166,7 +166,13 @@ impl From<&VisibleData> for SerializedVisibleData {
             data.get_intersection_rect().unwrap().into(),
             data.is_intersecting().unwrap(),
             data.get_root_bounds().unwrap().into(),
-            data.get_time().unwrap().elapsed().unwrap().as_millis(),
+            // The decoder adds time_ms to UNIX_EPOCH. Preserve the observation's
+            // timestamp, not its age: elapsed() also reads an unavailable clock on wasm.
+            data.get_time()
+                .unwrap()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
         )
     }
 }

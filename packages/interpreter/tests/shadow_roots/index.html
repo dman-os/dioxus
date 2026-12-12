@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- Browser harness for `data-dioxus-shadow`. Serve `packages/interpreter/` over HTTP
+<!-- Browser harness for generated mount elements. Serve `packages/interpreter/` over HTTP
      and open /tests/shadow_roots/index.html in a real engine (see run.sh). The
      page drives the generated core.js/native.js with hand-written edits and
      writes PASS/FAIL lines into <pre id="out">. -->
@@ -63,10 +63,8 @@
     it.createElementTop("button"); it.setId(5); it.addTopEventListener("click", true);
     it.appendChildrenToTop(1);
 
-    // shadow host (id 1) with listener-carrying button (id 2); the attribute
-    // arrives after CreateElement, children are appended afterwards.
-    it.createElementTop("div"); it.setId(1);
-    it.setTopAttribute("data-dioxus-shadow", "", null);
+    // Only a registered binding gets a root, never an attribute on an ordinary element.
+    it.createElementTop("ct-view-0123abcd"); it.setId(1);
     it.addTopEventListener("focus", false); // non-bubbling listener on the host itself
     it.createElementTop("button"); it.setId(2); it.addTopEventListener("click", true);
     it.appendChildrenToTop(1);
@@ -80,12 +78,13 @@
     inner.classList.add("kit-probe");
     check("host stylesheet applies inside the shadow root", getComputedStyle(inner).color === "rgb(1, 2, 3)", getComputedStyle(inner).color);
     // The kit is shared; each root also owns a private sheet (even when initially empty).
-    const [kit, local] = host.shadowRoot.adoptedStyleSheets;
-    const sibling = document.createElement("div");
-    it.setAttributeInner(sibling, "data-dioxus-shadow", "", null);
+    const [kit, theme, local] = host.shadowRoot.adoptedStyleSheets;
+    const sibling = document.createElement(host.localName);
     check("the shadow roots share the kit but not their own sheets",
       kit && local && sibling.shadowRoot.adoptedStyleSheets[0] === kit &&
-      sibling.shadowRoot.adoptedStyleSheets[1] !== local);
+      sibling.shadowRoot.adoptedStyleSheets[1] === theme && sibling.shadowRoot.adoptedStyleSheets[2] !== local);
+    it.setAttributeInner(host, 'data-dioxus-shadow-sheet', '.kit-probe { color: red }', null);
+    check('obsolete sheet attribute cannot write an existing root', local.cssRules.length === 0);
     const microStyle = document.createElement("style");
     microStyle.textContent = ".kit-probe{color:rgb(4, 5, 6)} .leak-probe{color:rgb(9, 9, 9)}";
     host.shadowRoot.prepend(microStyle);
@@ -126,19 +125,19 @@
     check("non-bubbling host listener keeps host id", seen.at(-1) === "focus:1", seen.join(","));
 
     // template cloning: a shadow host with a child cloned via cloneTop must keep its shadow content
-    it.createElementTop("section");
-    it.setTopAttribute("data-dioxus-shadow", "", null);
+    it.createElementTop("ct-view-0123abcd");
     it.createElementTop("p"); it.appendChildrenToTop(1);
     it.cloneTop();
     const clone = it.stack.at(-1)[0];
     check("cloneTop preserves shadow host content", !!clone.shadowRoot && clone.shadowRoot.firstChild?.tagName === "P" && clone.childNodes.length === 0);
     it.pop();
 
-    // attribute set after children (reverse order) migrates children into the shadow root
+    // The obsolete mark is ordinary data regardless of insertion order.
     it.createElementTop("div"); it.createElementTop("p"); it.appendChildrenToTop(1);
     it.setTopAttribute("data-dioxus-shadow", "", null);
     const late = it.stack.at(-1)[0];
-    check("late attribute moves existing children into shadow root", late.shadowRoot?.firstChild?.tagName === "P" && late.childNodes.length === 0);
+    it.createElementTop('span'); it.appendChildrenToTop(1);
+    check('obsolete attributes cannot create a root or move children', !late.shadowRoot && late.children.length === 2);
     it.pop();
     const outer = 'ct-layout-01234567', nested = 'ct-panel-12345678';
     // Build detached templates. The nested host is created before its destination
@@ -281,6 +280,19 @@
     foreign.shadowRoot.firstChild.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
     check('a foreign shadow root still reaches the document root once',
       seen.length === count + 1 && seen.at(-1) === 'click:0', seen.join(','));
+    it.pushRoot(foreign); it.createElementTop('span'); it.appendChildrenToTop(1); it.pop();
+    check('foreign components keep their own shadow trees and receive light children',
+      foreign.firstChild?.localName === 'span' && foreign.shadowRoot.childNodes.length === 1);
+    // Another renderer may share this document; neither gets the other's guest events.
+    const other = new core.BaseInterpreter(), otherRoot = document.createElement('div');
+    document.body.append(otherRoot);
+    let leaked = 0;
+    other.initialize(otherRoot, () => leaked++);
+    other.createListener('change', otherRoot, true);
+    a.remove(); root.append(a);
+    deep.dispatchEvent(new Event('change', { bubbles: true }));
+    check('a second interpreter does not receive events for this binding', leaked === 0);
+    otherRoot.remove();
     foreign.remove();
   } catch (e) {
     check("harness ran without throwing", false, String(e && e.stack || e));

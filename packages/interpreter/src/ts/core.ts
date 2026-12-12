@@ -5,9 +5,6 @@ import { setAttributeInner } from "./set_attribute";
 
 export type NodeId = number;
 
-// Attribute set by the renderer on an element that must own a shadow root.
-export const SHADOW_ATTRIBUTE = "data-dioxus-shadow";
-
 // Attribute that makes an element stand in for the document's scroller: `data-dioxus-scroll-proxy`
 // = "document". Standard Dioxus can only observe and drive an element's scroll, but some UI must
 // scroll the document itself (a nested `overflow: auto` element gets no momentum scrolling in
@@ -119,24 +116,9 @@ function hostSheets(): CSSStyleSheet[] {
   return [hostSheet as CSSStyleSheet];
 }
 
-// A shadow root's own stylesheet arrives as the text of its host's `data-dioxus-shadow-sheet`
-// attribute and is adopted as a constructable sheet after the host sheet, never as a `<style>` element.
-// A page whose CSP has no `'unsafe-inline'` in `style-src-elem` refuses every inline `<style>`
-// element (and reports each as a violation), while an attribute's text is data and a
-// constructable sheet is not an inline element, so this styles a shadow root under that CSP. The
-// sheet is unlayered and adopted after the host sheet, so it outranks the host sheet (see the cascade above).
-// The attribute and the shadow mark arrive in no fixed order: whichever comes second applies it.
-export const SHADOW_SHEET_ATTRIBUTE = "data-dioxus-shadow-sheet";
+// A constructable sheet is not an inline style element, so a mount can supply
+// private rules under a style-src-elem 'self' policy.
 const ownSheets = new WeakMap<ShadowRoot, CSSStyleSheet>();
-function adoptOwnSheet(shadow: ShadowRoot, text: string) {
-  let own = ownSheets.get(shadow);
-  if (!own) {
-    own = new CSSStyleSheet();
-    ownSheets.set(shadow, own);
-    shadow.adoptedStyleSheets = [...hostSheets(), own];
-  }
-  own.replaceSync(text);
-}
 
 // Host-generated bindings are a reserved vocabulary. Never register arbitrary guest tags.
 const mountTag = /^ct-[a-z0-9-]+-[0-9a-f]{8}$/;
@@ -168,15 +150,9 @@ function themeSheet(): CSSStyleSheet {
   return userSheet ??= new CSSStyleSheet();
 }
 
-// A bubbling listener is delegated to the root that contains the element, and a shadow root
-// hides the events that are not composed (`change`, `submit`, `reset`, `invalid`, `select`,
-// `scroll`, …) from every root outside it. Every interpreter therefore keeps its own delegated
-// listener on the shadow roots this bundle creates, for as long as they are connected.
-interface RootObserver {
-  adopt(root: ShadowRoot): void;
-  drop(root: ShadowRoot): void;
-}
-const rootObservers = new Set<RootObserver>();
+// Non-composed events (e.g. change) need delegation inside the mount. Two
+// interpreters can share a document but not their node ids or event streams.
+const mountOwners = new WeakMap<Element, BaseInterpreter>();
 
 // Dioxus builds detached trees bottom-up. Children need their destination before
 // a host is upgraded, but the host's registry depends on where it will land.
@@ -203,13 +179,11 @@ class CtMount extends HTMLElement {
   // connection, when every listener it holds is known. A mount that is removed and inserted
   // again is adopted again; one that goes away takes its delegated listeners with it.
   connectedCallback() {
-    const root = this.shadowRoot;
-    if (root) for (const observer of rootObservers) observer.adopt(root);
+    mountOwners.get(this)?.adoptShadowRoot(this.shadowRoot!);
   }
 
   disconnectedCallback() {
-    const root = this.shadowRoot;
-    if (root) for (const observer of rootObservers) observer.drop(root);
+    mountOwners.get(this)?.dropShadowRoot(this.shadowRoot!);
   }
 
   attributeChangedCallback(_name: string, _old: string | null, text: string | null) {
@@ -277,10 +251,11 @@ function isBinding(tag: string) {
   return tag === styleTag || mountTag.test(tag);
 }
 
-function createMount(tag: string): HTMLElement {
+function createMount(tag: string, owner: BaseInterpreter): HTMLElement {
   if (!scoped) defineBinding(customElements, tag);
   const element = document.createElement(tag, scoped ? {customElementRegistry: null} : undefined);
   if (tag !== styleTag) {
+    mountOwners.set(element, owner);
     if (scoped) CtMount.prepare(element);
     element.setAttribute('data-ct-mount', '');
   }
@@ -306,10 +281,11 @@ function bindMounts(node: Node, parent: Node) {
   }
 }
 
-// The node that holds `node`'s children: its shadow root when it has one,
-// otherwise `node` itself.
+// Other custom elements own their internals. Append, walk and clone only
+// their light children, even when they expose an open shadow root.
 export function childContainer(node: Node): Node {
-  return (node as Element).shadowRoot ?? node;
+  const element = node as Element;
+  return mountOwners.has(element) ? element.shadowRoot! : node;
 }
 
 // Element decorated with the listener bookkeeping properties that the
@@ -341,13 +317,8 @@ export class BaseInterpreter {
     };
   };
 
-  // The shadow roots this interpreter delegates to, beside `root`. A mount's root is adopted
-  // while it is connected (see `CtMount`); a legacy `data-dioxus-shadow` root is adopted when
-  // it is created and dropped once its host has left the document.
+  // Only this interpreter's connected mounts, never other components' roots.
   shadowRoots: Set<ShadowRoot>;
-  // Roots whose host has been in the document: only those are pruned when the host is gone,
-  // so a root that is still waiting to be inserted is never dropped.
-  connectedRoots: WeakSet<ShadowRoot>;
 
   root: HTMLElement;
   handler: EventListener;
@@ -373,7 +344,6 @@ export class BaseInterpreter {
     this.global = {};
     this.local = {};
     this.shadowRoots = new Set();
-    this.connectedRoots = new WeakSet();
     this.scrollProxies = new Set();
     this.root = root;
 
@@ -384,11 +354,6 @@ export class BaseInterpreter {
 
     // make sure to set the root element's ID so it still registers events
     root.setAttribute("data-dioxus-id", "0");
-
-    rootObservers.add({
-      adopt: (shadow) => this.adoptShadowRoot(shadow),
-      drop: (shadow) => this.dropShadowRoot(shadow),
-    });
   }
 
   handleResizeEvent(entry: ResizeObserverEntry) {
@@ -521,7 +486,6 @@ export class BaseInterpreter {
     }
 
     if (bubbles) {
-      this.pruneShadowRoots();
       let entry = this.global[event_name];
       if (entry === undefined) {
         entry = this.global[event_name] = { active: 0, callbacks: new Map() };
@@ -564,7 +528,7 @@ export class BaseInterpreter {
   }
 
   // Take a shadow root into this interpreter's delegation, with every event name already
-  // delegated. Called when a mount connects and when a legacy shadow root is created.
+  // delegated. Called when a mount connects.
   adoptShadowRoot(shadow: ShadowRoot) {
     if (this.shadowRoots.has(shadow)) return;
     this.shadowRoots.add(shadow);
@@ -580,19 +544,6 @@ export class BaseInterpreter {
       if (callback) {
         shadow.removeEventListener(name, callback);
         entry.callbacks.delete(shadow);
-      }
-    }
-  }
-
-  // Drop the legacy roots whose host has left the document. A mount's root reports its own
-  // disconnection; a legacy root has no such callback, and a host removed with its subtree is
-  // only noticed here, on the next delegation.
-  pruneShadowRoots() {
-    for (const shadow of this.shadowRoots) {
-      if (shadow.host.isConnected) {
-        this.connectedRoots.add(shadow);
-      } else if (this.connectedRoots.has(shadow)) {
-        this.dropShadowRoot(shadow);
       }
     }
   }
@@ -697,7 +648,7 @@ export class BaseInterpreter {
   createElementTop(tag: string, ns: string | null) {
     this.stack.push([
       ns ? document.createElementNS(ns, tag) :
-        isBinding(tag) ? createMount(tag) : document.createElement(tag),
+        isBinding(tag) ? createMount(tag, this) : document.createElement(tag),
       null,
     ]);
   }
@@ -718,8 +669,8 @@ export class BaseInterpreter {
   cloneDeep(node: Node): Node {
     if (
       !(node instanceof Element) ||
-      !(node.shadowRoot || node.localName === styleTag ||
-        node.querySelector(`[${SHADOW_ATTRIBUTE}], [data-ct-mount], ${styleTag}`))
+      !(mountOwners.has(node) || node.localName === styleTag ||
+        node.querySelector(`[data-ct-mount], ${styleTag}`))
     ) {
       return node.cloneNode(true);
     }
@@ -727,14 +678,14 @@ export class BaseInterpreter {
     // fresh root so an enclosing template clone can supply its own registry.
     let copy: Element;
     if (isBinding(node.localName) && node instanceof HTMLElement) {
-      copy = createMount(node.localName);
+      copy = createMount(node.localName, this);
       for (const attr of Array.from(node.attributes)) {
         copy.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
       }
     } else {
       copy = node.cloneNode(false) as Element;
     }
-    const into = this.ensureShadowRoot(copy);
+    const into = childContainer(copy);
     for (const child of childContainer(node).childNodes) {
       const clone = this.cloneDeep(child);
       bindMounts(clone, into);
@@ -743,34 +694,12 @@ export class BaseInterpreter {
     return copy;
   }
 
-  // Give `node` its shadow root if it is marked with `data-dioxus-shadow`.
-  //
-  // The mark is a plain attribute: the renderer emits it as a SetAttribute
-  // after CreateElement, so the element does not yet carry it when it is
-  // created, and children arrive after it in the same batch. We therefore
-  // attach when the attribute is set (see `setAttributeInner`) and again,
-  // idempotently, when children are inserted. If children landed first, they
-  // are moved into the shadow root so that the light DOM of a host is always
-  // empty. The mode is "open" because the event path (`composedPath`) of
-  // closed roots is hidden from the root listener.
-  ensureShadowRoot(node: Node): Node {
-    const element = node as Element;
-    if (element.shadowRoot) return element.shadowRoot;
-    if (!element.hasAttribute?.(SHADOW_ATTRIBUTE)) return node;
-    const shadow = element.attachShadow({ mode: "open" });
-    adoptOwnSheet(shadow, element.getAttribute(SHADOW_SHEET_ATTRIBUTE) ?? "");
-    shadow.append(...Array.from(element.childNodes));
-    // The children moved in may already listen, so this root takes over their delegation now.
-    this.adoptShadowRoot(shadow);
-    return shadow;
-  }
-
   appendChildrenToTop(many: number) {
     const parentIdx = this.stack.length - many - 1;
     // children of a shadow host live in its shadow root. Every other
     // insertion path (insertAfter/Before, replaceWith) takes `parentNode` of
     // an anchor, which is the ShadowRoot itself for nodes inside one.
-    const parent = this.ensureShadowRoot(this.stack[parentIdx][0]);
+    const parent = childContainer(this.stack[parentIdx][0]);
     const items = this.stack.splice(parentIdx + 1, many);
     this.applyChunk(items, parent, null);
   }
@@ -910,11 +839,6 @@ export class BaseInterpreter {
     ns: string | null,
   ) {
     setAttributeInner(node as HTMLElement, field, value, ns ?? "");
-    if (field === SHADOW_ATTRIBUTE && !ns) this.ensureShadowRoot(node);
-    if (field === SHADOW_SHEET_ATTRIBUTE && !ns) {
-      const shadow = (node as Element).shadowRoot;
-      if (shadow) adoptOwnSheet(shadow, value);
-    }
     // Listeners and attributes of one element arrive in no fixed order: a proxy mark that comes
     // after its listeners moves them from the element's own scroll and size to the viewport's.
     if (

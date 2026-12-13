@@ -288,6 +288,53 @@ export function childContainer(node: Node): Node {
   return mountOwners.has(element) ? element.shadowRoot! : node;
 }
 
+// Template walks and sibling edits address one sequence. A supplied child lives in
+// the host's light DOM, with an inert comment marking its position in that sequence
+// in the shadow root. Only projected nodes pay for a marker. The maps distinguish
+// our markers from application comments; neither is exposed as a guest element id.
+const lightAt = new WeakMap<Node, Element>();
+const positionOf = new WeakMap<Node, Comment>();
+
+function insertLogical(node: Node, parent: Node, before: Node | null) {
+  const old = positionOf.get(node);
+  if (before && (before === node || before === old)) return;
+  if (parent instanceof ShadowRoot && mountOwners.has(parent.host) &&
+      node instanceof Element && node.hasAttribute('slot')) {
+    const marker = old ?? document.createComment('');
+    if (!old) { positionOf.set(node, marker); lightAt.set(marker, node); }
+    parent.insertBefore(marker, before);
+    // HTML orders assignments by light-DOM order, independent of slot name.
+    let next: Element | null = null;
+    for (let cursor = before; cursor; cursor = cursor.nextSibling) {
+      next = lightAt.get(cursor) ?? null;
+      if (next) break;
+    }
+    if (scoped) bindMounts(node, parent.host);
+    parent.host.insertBefore(node, next);
+  } else {
+    if (old) { old.remove(); lightAt.delete(old); positionOf.delete(node); }
+    if (scoped) bindMounts(node, parent);
+    parent.insertBefore(node, before);
+  }
+}
+
+// A change between two names is native slot reassignment, not a DOM move (which
+// would blur a focused control). Only crossing the light/shadow boundary moves it.
+function projectSlot(node: Element) {
+  const marker = positionOf.get(node);
+  if (marker && !node.hasAttribute('slot')) {
+    insertLogical(node, marker.parentNode!, marker.nextSibling);
+  } else if (!marker && node.parentNode instanceof ShadowRoot && mountOwners.has(node.parentNode.host)) {
+    insertLogical(node, node.parentNode, node.nextSibling);
+  }
+}
+
+function removeLogical(node: Node) {
+  const marker = positionOf.get(node);
+  if (marker) { marker.remove(); positionOf.delete(node); lightAt.delete(marker); }
+  (node as ChildNode).remove();
+}
+
 // Element decorated with the listener bookkeeping properties that the
 // interpreter attaches at runtime.
 interface ListenerElement extends Element {
@@ -638,7 +685,7 @@ export class BaseInterpreter {
     const parent = childContainer(this.stack[this.stack.length - 1][0]);
     const child = parent.childNodes[index];
     if (!child) throw new Error("child: index out of bounds");
-    this.stack[this.stack.length - 1] = [child, null];
+    this.stack[this.stack.length - 1] = [lightAt.get(child) ?? child, null];
   }
 
   pop() {
@@ -687,18 +734,14 @@ export class BaseInterpreter {
     }
     const into = childContainer(copy);
     for (const child of childContainer(node).childNodes) {
-      const clone = this.cloneDeep(child);
-      bindMounts(clone, into);
-      into.appendChild(clone);
+      insertLogical(this.cloneDeep(lightAt.get(child) ?? child), into, null);
     }
     return copy;
   }
 
   appendChildrenToTop(many: number) {
     const parentIdx = this.stack.length - many - 1;
-    // children of a shadow host live in its shadow root. Every other
-    // insertion path (insertAfter/Before, replaceWith) takes `parentNode` of
-    // an anchor, which is the ShadowRoot itself for nodes inside one.
+    // Insert against the logical sequence, including markers for projected children.
     const parent = childContainer(this.stack[parentIdx][0]);
     const items = this.stack.splice(parentIdx + 1, many);
     this.applyChunk(items, parent, null);
@@ -711,22 +754,25 @@ export class BaseInterpreter {
     this.stack.pop();
     const real = target as ListenerElement;
     if (real.listening) this.removeAllNonBubblingListeners(real);
-    const parent = target.parentNode as Node;
-    const next = target.nextSibling;
-    (target as ChildNode).remove();
+    const anchor = positionOf.get(target) ?? target;
+    const parent = anchor.parentNode!;
+    const next = anchor.nextSibling;
+    removeLogical(target);
     this.applyChunk(items, parent, next);
   }
 
   insertAfterTop(many: number) {
     const anchorIdx = this.stack.length - many - 1;
-    const anchor = this.stack[anchorIdx][0];
+    const node = this.stack[anchorIdx][0];
+    const anchor = positionOf.get(node) ?? node;
     const items = this.stack.splice(anchorIdx + 1, many);
     this.applyChunk(items, anchor.parentNode as Node, anchor.nextSibling);
   }
 
   insertBeforeTop(many: number) {
     const anchorIdx = this.stack.length - many - 1;
-    const anchor = this.stack[anchorIdx][0];
+    const node = this.stack[anchorIdx][0];
+    const anchor = positionOf.get(node) ?? node;
     const items = this.stack.splice(anchorIdx + 1, many);
     this.applyChunk(items, anchor.parentNode as Node, anchor);
   }
@@ -740,7 +786,7 @@ export class BaseInterpreter {
     if (!targetEntry) return;
     const node = targetEntry[0] as ListenerElement;
     if (node.listening) this.removeAllNonBubblingListeners(node);
-    (node as ChildNode).remove();
+    removeLogical(node);
   }
 
   setTopAttribute(field: string, value: string, ns: string | null) {
@@ -765,6 +811,10 @@ export class BaseInterpreter {
           break;
         case "selected":
           node.selected = false;
+          break;
+        case "slot":
+          node.removeAttribute(field);
+          projectSlot(node);
           break;
         case "dangerous_inner_html":
           node.innerHTML = "";
@@ -826,10 +876,7 @@ export class BaseInterpreter {
   // Insert each node in `items` into `parent` before `cursorBefore`, appending
   // when `cursorBefore` is null. Insertion order is preserved.
   applyChunk(items: StackEntry[], parent: Node, cursorBefore: Node | null) {
-    for (const [node] of items) {
-      if (scoped) bindMounts(node, parent);
-      parent.insertBefore(node, cursorBefore);
-    }
+    for (const [node] of items) insertLogical(node, parent, cursorBefore);
   }
 
   setAttributeInner(
@@ -839,6 +886,7 @@ export class BaseInterpreter {
     ns: string | null,
   ) {
     setAttributeInner(node as HTMLElement, field, value, ns ?? "");
+    if (!ns && field === 'slot') projectSlot(node as Element);
     // Listeners and attributes of one element arrive in no fixed order: a proxy mark that comes
     // after its listeners moves them from the element's own scroll and size to the viewport's.
     if (

@@ -294,6 +294,7 @@
     check('a second interpreter does not receive events for this binding', leaked === 0);
     otherRoot.remove();
     foreign.remove();
+    (await import('./slots.js')).checkSlots(it, seen, check);
   } catch (e) {
     check("harness ran without throwing", false, String(e && e.stack || e));
   }

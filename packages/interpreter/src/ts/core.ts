@@ -288,6 +288,88 @@ export function childContainer(node: Node): Node {
   return mountOwners.has(element) ? element.shadowRoot! : node;
 }
 
+// The container a child of an owned mount belongs in: a `slot` attribute (including
+// `slot=""`) keeps the child in the host's light DOM where the platform assigns it to a
+// matching `<slot>`; every other child is shadow content of the mount itself.
+function slotDestination(host: Element, node: Node): Node {
+  const slot = node instanceof Element ? node.getAttribute("slot") : null;
+  return slot !== null ? host : host.shadowRoot!;
+}
+
+// The logical children of an owned mount: insertion order across its light DOM and its
+// shadow root, which `child(index)`, cloning and anchored edits address. The list is
+// created only once a slotted child arrives — before that the shadow root's children
+// already are the logical sequence — and is authoritative from then on.
+const logicalChildren = new WeakMap<Element, Node[]>();
+
+function ensureLogicalChildren(host: Element): Node[] {
+  let list = logicalChildren.get(host);
+  if (!list) {
+    list = Array.from(host.shadowRoot!.childNodes);
+    logicalChildren.set(host, list);
+  }
+  return list;
+}
+
+// The sequence to insert `items` into. If this insertion is what creates the list, the
+// snapshot saw the moving items still standing in the shadow root, so they come back
+// out here and rejoin below at the position the insertion gives them. (Entries in a
+// list that already existed were retired by `detachLogical`.)
+function sequenceFor(host: Element, items: StackEntry[]): Node[] {
+  if (logicalChildren.has(host)) return logicalChildren.get(host)!;
+  const fresh = ensureLogicalChildren(host);
+  for (const [node] of items) {
+    const at = fresh.indexOf(node);
+    if (at !== -1) fresh.splice(at, 1);
+  }
+  return fresh;
+}
+
+// The owned mount whose direct children contain `node` (in either container), or null.
+function ownedHostOf(node: Node): Element | null {
+  const parent = node.parentNode;
+  const host = parent instanceof ShadowRoot ? parent.host : parent;
+  return host instanceof Element && mountOwners.has(host) ? host : null;
+}
+
+// A move retires the sequence entry where the node lives now: Dioxus reparents and
+// reorders existing nodes rather than recreating them, and both the old mount's walk
+// and this one's positions must stop counting it. Called before the position of any
+// anchor is read, because removing an earlier entry shifts it.
+function detachLogical(node: Node) {
+  const host = ownedHostOf(node);
+  const list = host ? logicalChildren.get(host) : undefined;
+  if (!list) return;
+  const at = list.indexOf(node);
+  if (at !== -1) list.splice(at, 1);
+}
+
+// Place `node` in its container at logical position `at`: the cursor is the node already
+// living in that container closest after `at`, which keeps each container's physical
+// order equal to the logical order.
+function placeLogical(host: Element, list: Node[], at: number, node: Node, into: Node) {
+  let cursor: Node | null = null;
+  for (let index = at; index < list.length; index++) {
+    if (list[index].parentNode === into) {
+      cursor = list[index];
+      break;
+    }
+  }
+  if (scoped) bindMounts(node, into);
+  into.insertBefore(node, cursor);
+}
+
+// Insert `items` at logical position `at` of an owned mount, each into the container its
+// slot chooses.
+function insertLogical(host: Element, list: Node[], at: number, items: StackEntry[]) {
+  let position = at;
+  for (const [node] of items) {
+    placeLogical(host, list, position, node, slotDestination(host, node));
+    list.splice(position, 0, node);
+    position++;
+  }
+}
+
 // Element decorated with the listener bookkeeping properties that the
 // interpreter attaches at runtime.
 interface ListenerElement extends Element {
@@ -635,8 +717,11 @@ export class BaseInterpreter {
   }
 
   child(index: number) {
-    const parent = childContainer(this.stack[this.stack.length - 1][0]);
-    const child = parent.childNodes[index];
+    const top = this.stack[this.stack.length - 1][0];
+    // An owned mount walks its logical sequence, which interleaves the children it
+    // projected into its light DOM with the ones it kept in its shadow root.
+    const list = top instanceof Element ? logicalChildren.get(top) : undefined;
+    const child = list ? list[index] : childContainer(top).childNodes[index];
     if (!child) throw new Error("child: index out of bounds");
     this.stack[this.stack.length - 1] = [child, null];
   }
@@ -685,11 +770,33 @@ export class BaseInterpreter {
     } else {
       copy = node.cloneNode(false) as Element;
     }
-    const into = childContainer(copy);
-    for (const child of childContainer(node).childNodes) {
+    // An owned mount clones its logical children, each back into the container its slot
+    // chooses: the copy projects the same content the source did.
+    const sourceList = mountOwners.has(node)
+      ? logicalChildren.get(node)
+      : undefined;
+    const children = sourceList ?? childContainer(node).childNodes;
+    const owned = mountOwners.has(copy);
+    for (const child of children) {
+      const slotted =
+        owned && child instanceof Element && child.getAttribute("slot") !== null;
+      const into = owned
+        ? slotted
+          ? copy
+          : copy.shadowRoot!
+        : childContainer(copy);
+      // Create the copy's list before appending a slotted clone, so the snapshot is
+      // exactly the shadow clones so far and the light one joins as a new entry.
+      const list =
+        !owned || logicalChildren.has(copy)
+          ? logicalChildren.get(copy)
+          : slotted
+            ? ensureLogicalChildren(copy)
+            : undefined;
       const clone = this.cloneDeep(child);
       bindMounts(clone, into);
       into.appendChild(clone);
+      list?.push(clone);
     }
     return copy;
   }
@@ -699,9 +806,26 @@ export class BaseInterpreter {
     // children of a shadow host live in its shadow root. Every other
     // insertion path (insertAfter/Before, replaceWith) takes `parentNode` of
     // an anchor, which is the ShadowRoot itself for nodes inside one.
-    const parent = childContainer(this.stack[parentIdx][0]);
+    const parent = this.stack[parentIdx][0];
     const items = this.stack.splice(parentIdx + 1, many);
-    this.applyChunk(items, parent, null);
+    if (!(parent instanceof Element) || !mountOwners.has(parent)) {
+      this.applyChunk(items, childContainer(parent), null);
+      return;
+    }
+    // Appending to an owned mount: each child goes to the container its slot
+    // chooses, and the logical sequence records them in this order. A child that
+    // already lives somewhere leaves its old entry behind first.
+    for (const [node] of items) detachLogical(node);
+    let list = logicalChildren.get(parent);
+    if (!list && items.some(([node]) => node instanceof Element && node.hasAttribute("slot"))) {
+      list = sequenceFor(parent, items);
+    }
+    for (const [node] of items) {
+      const into = slotDestination(parent, node);
+      if (scoped) bindMounts(node, into);
+      into.appendChild(node);
+      list?.push(node);
+    }
   }
 
   replaceTopWith(many: number) {
@@ -711,16 +835,37 @@ export class BaseInterpreter {
     this.stack.pop();
     const real = target as ListenerElement;
     if (real.listening) this.removeAllNonBubblingListeners(real);
-    const parent = target.parentNode as Node;
-    const next = target.nextSibling;
+    const host = ownedHostOf(target);
+    if (!host) {
+      const parent = target.parentNode as Node;
+      const next = target.nextSibling;
+      (target as ChildNode).remove();
+      this.applyChunk(items, parent, next);
+      return;
+    }
+    // The replacement takes the target's logical position even when it lands in the
+    // other container: a placeholder in the root replaced by slotted content moves.
+    for (const [node] of items) detachLogical(node);
+    const list = sequenceFor(host, items);
+    let at = list.indexOf(target);
+    if (at === -1) at = list.length;
+    else list.splice(at, 1);
     (target as ChildNode).remove();
-    this.applyChunk(items, parent, next);
+    insertLogical(host, list, at, items);
   }
 
   insertAfterTop(many: number) {
     const anchorIdx = this.stack.length - many - 1;
     const anchor = this.stack[anchorIdx][0];
     const items = this.stack.splice(anchorIdx + 1, many);
+    const host = ownedHostOf(anchor);
+    if (host) {
+      for (const [node] of items) detachLogical(node);
+      const list = sequenceFor(host, items);
+      const anchorAt = list.indexOf(anchor);
+      insertLogical(host, list, anchorAt === -1 ? list.length : anchorAt + 1, items);
+      return;
+    }
     this.applyChunk(items, anchor.parentNode as Node, anchor.nextSibling);
   }
 
@@ -728,6 +873,14 @@ export class BaseInterpreter {
     const anchorIdx = this.stack.length - many - 1;
     const anchor = this.stack[anchorIdx][0];
     const items = this.stack.splice(anchorIdx + 1, many);
+    const host = ownedHostOf(anchor);
+    if (host) {
+      for (const [node] of items) detachLogical(node);
+      const list = sequenceFor(host, items);
+      const anchorAt = list.indexOf(anchor);
+      insertLogical(host, list, anchorAt === -1 ? list.length : anchorAt, items);
+      return;
+    }
     this.applyChunk(items, anchor.parentNode as Node, anchor);
   }
 
@@ -740,16 +893,32 @@ export class BaseInterpreter {
     if (!targetEntry) return;
     const node = targetEntry[0] as ListenerElement;
     if (node.listening) this.removeAllNonBubblingListeners(node);
+    const host = ownedHostOf(node);
+    const list = host ? logicalChildren.get(host) : undefined;
+    const at = list ? list.indexOf(node) : -1;
     (node as ChildNode).remove();
+    if (list && at !== -1) list.splice(at, 1);
+  }
+
+  // Re-project a child of an owned mount after its `slot` attribute changed. Its logical
+  // position is unchanged: reassignment moves the same content between containers, it
+  // does not reorder the mount.
+  private reprojectSlot(node: Node) {
+    const host = ownedHostOf(node);
+    if (!host) return;
+    const list = ensureLogicalChildren(host);
+    const at = list.indexOf(node);
+    if (at === -1) return;
+    const into = slotDestination(host, node);
+    if (node.parentNode === into) return;
+    (node as ChildNode).remove();
+    placeLogical(host, list, at, node, into);
   }
 
   setTopAttribute(field: string, value: string, ns: string | null) {
-    this.setAttributeInner(
-      this.stack[this.stack.length - 1][0],
-      field,
-      value,
-      ns,
-    );
+    const node = this.stack[this.stack.length - 1][0];
+    this.setAttributeInner(node, field, value, ns);
+    if (field === "slot" && !ns) this.reprojectSlot(node);
   }
 
   removeTopAttribute(field: string, ns: string | null) {
@@ -778,6 +947,9 @@ export class BaseInterpreter {
     } else {
       node.removeAttributeNS(ns, field);
     }
+    // Dropping the assignment reprojects the child too: it returns to the mount's
+    // shadow root, at the same logical position.
+    if (field === "slot" && !ns) this.reprojectSlot(node);
   }
 
   addTopEventListener(event_name: string, bubbles: boolean) {
@@ -827,6 +999,8 @@ export class BaseInterpreter {
   // when `cursorBefore` is null. Insertion order is preserved.
   applyChunk(items: StackEntry[], parent: Node, cursorBefore: Node | null) {
     for (const [node] of items) {
+      // Landing outside its old mount, the node retires that mount's entry.
+      detachLogical(node);
       if (scoped) bindMounts(node, parent);
       parent.insertBefore(node, cursorBefore);
     }
